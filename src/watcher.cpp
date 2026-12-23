@@ -5,10 +5,12 @@
 #include <mach-o/dyld.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sys/attr.h>
 #include <sys/file.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
+#include "prefs.h"
 #include "store.h"
 
 extern char** environ;
@@ -20,11 +22,16 @@ static const double kPollSeconds = 0.5;
 
 static std::string gDir;
 static PasteboardRef gBoard;
-static pid_t gPicker, gCapture;
+static pid_t gPicker, gCapture, gShots, gMenu;
 static int gTries;      // captures still to attempt for the current change
 static bool gChanged;   // pasteboard changed while a capture was running
 static int gShotTries;  // same pair, for the screenshot folder
 static bool gShotsChanged;
+static double gLastCopy;   // when something other than our screenshots was copied
+static double gHoldShots;  // no screenshots before this time; a paste is under way
+
+// Marks clipboard content we put there ourselves and have already saved.
+#define kOwnFlavor "local.featherclip.screenshot"
 
 // ---------------------------------------------------------------- capture
 
@@ -58,7 +65,13 @@ static bool isPrivate(const std::string& t) {
 
 static bool put(FILE* f, const void* p, size_t n) { return fwrite(p, 1, n, f) == n; }
 
-enum Result { kSaved, kEmpty, kSkipped };
+static const uint64_t kHashStart = 14695981039346656037ull;  // FNV-1a
+static void addHash(uint64_t& h, const UInt8* p, uint64_t n) {
+    for (uint64_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
+    h = (h ^ n) * 1099511628211ull;
+}
+
+enum Result { kSaved, kEmpty, kSkipped, kOwn };
 
 static Result writeClip(FILE* f, uint64_t& hash) {
     ItemCount items = 0;
@@ -77,6 +90,7 @@ static Result writeClip(FILE* f, uint64_t& hash) {
             CFStringRef name = (CFStringRef)CFArrayGetValueAtIndex(fl, k);
             std::string t = str(name);
             if (isPrivate(t)) { CFRelease(fl); return kSkipped; }
+            if (t == kOwnFlavor) { CFRelease(fl); return kOwn; }
             PasteboardFlavorFlags flags = 0;
             PasteboardGetItemFlavorFlags(gBoard, id, name, &flags);
             // macOS regenerates translated flavors by itself; no need to store them.
@@ -99,7 +113,7 @@ static Result writeClip(FILE* f, uint64_t& hash) {
 
     Header h = {{'F', 'C', 'L', '1'}, kNone, 0, 0, (uint32_t)items, 0};
     if (!put(f, &h, sizeof h)) return kSkipped;
-    hash = 14695981039346656037ull;
+    hash = kHashStart;
     CFIndex total = 0;
 
     for (size_t i = 0; i < all.size(); i++) {
@@ -128,8 +142,7 @@ static Result writeClip(FILE* f, uint64_t& hash) {
                         h.mainOff = at;
                         h.mainLen = dl;
                     }
-                    for (CFIndex b = 0; b < len; b++) hash = (hash ^ bytes[b]) * 1099511628211ull;
-                    hash = (hash ^ dl) * 1099511628211ull;
+                    addHash(hash, bytes, len);
                 }
                 if (!ok) { CFRelease(data); return kSkipped; }
                 total += len;
@@ -148,6 +161,18 @@ static Result writeClip(FILE* f, uint64_t& hash) {
     return put(f, &h, sizeof h) && fflush(f) == 0 ? kSaved : kSkipped;
 }
 
+// The same file a pasteboard capture of this image would produce.
+static Result writeImage(FILE* f, uint64_t& hash, CFStringRef type, CFDataRef data) {
+    std::string t = str(type);
+    uint32_t count = 1, nl = (uint32_t)t.size();
+    uint64_t dl = CFDataGetLength(data);
+    Header h = {{'F', 'C', 'L', '1'}, kImage, sizeof(Header) + 16 + nl, dl, 1, 0};
+    hash = kHashStart;
+    addHash(hash, CFDataGetBytePtr(data), dl);
+    return put(f, &h, sizeof h) && put(f, &count, 4) && put(f, &nl, 4) && put(f, &dl, 8) &&
+           put(f, t.data(), nl) && put(f, CFDataGetBytePtr(data), dl) ? kSaved : kSkipped;
+}
+
 static void prune() {
     size_t n = 0;
     uint64_t bytes = 0;
@@ -161,13 +186,14 @@ static void prune() {
     }
 }
 
-static Result capture() {
-    std::string tmp = gDir + "/.tmp";
+// Adds a clip to the history; `write` fills the file and its hash.
+template <class Write> static Result save(Write write) {
+    std::string tmp = gDir + "/.tmp" + std::to_string(getpid());
     int fd = open(tmp.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600);
     FILE* f = fd < 0 ? nullptr : fdopen(fd, "w+");
     if (!f) { if (fd >= 0) close(fd); return kSkipped; }
     uint64_t hash = 0;
-    Result r = writeClip(f, hash);
+    Result r = write(f, hash);
     bool closed = fclose(f) == 0;
     if (r == kSaved && closed) {
         char key[18], name[40];
@@ -176,15 +202,19 @@ static Result capture() {
         snprintf(key, sizeof key, "%016llx", hash);
         snprintf(name, sizeof name, "%016llx-%s", tv.tv_sec * 1000000ull + tv.tv_usec, key);
         std::string dest = name;
-        std::vector<std::string> old;
-        for (auto& n : listClips(gDir))
-            if (n.compare(17, 16, key) == 0) {
-                old.push_back(n);
-                if (isPinned(n) && !isPinned(dest)) dest += ".pin";
-            }
         if (rename(tmp.c_str(), (gDir + "/" + dest).c_str()) == 0) {
-            for (auto& n : old) if (n != dest) unlink((gDir + "/" + n).c_str());
+            // Drop older copies only after ours is in place: with two captures
+            // running at once, the newer one always wins and one always stays.
+            bool pinned = false;
+            for (auto& n : listClips(gDir))
+                if (n.compare(17, 16, key) == 0 && n < dest) {
+                    pinned |= isPinned(n);
+                    unlink((gDir + "/" + n).c_str());
+                }
+            if (pinned) rename((gDir + "/" + dest).c_str(), (gDir + "/" + dest + ".pin").c_str());
             prune();
+        } else {
+            unlink(tmp.c_str());
         }
     } else {
         unlink(tmp.c_str());
@@ -223,100 +253,178 @@ static CFStringRef imageType(const std::string& name) {
          : e == "tiff" ? CFSTR("public.tiff") : e == "heic" ? CFSTR("public.heic") : nullptr;
 }
 
-static bool newer(timespec a, timespec b) {
-    return a.tv_sec != b.tv_sec ? a.tv_sec > b.tv_sec : a.tv_nsec > b.tv_nsec;
+static double seconds(timespec t) { return t.tv_sec + t.tv_nsec / 1e9; }
+
+static double now() {
+    timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return seconds(t);
 }
 
-static std::string markerPath() { return gDir + "/.shots"; }
+// When the file arrived in its folder. A screenshot edited from its thumbnail
+// is moved in later and keeps its old creation time, so that is not enough.
+static double addedAt(const std::string& p, const struct stat& st) {
+    attrlist want = {ATTR_BIT_MAP_COUNT, 0, ATTR_CMN_ADDEDTIME, 0, 0, 0, 0};
+    struct __attribute__((packed, aligned(4))) { uint32_t len; timespec t; } got;
+    if (getattrlist(p.c_str(), &want, &got, sizeof got, FSOPT_NOFOLLOW) || got.len < sizeof got)
+        return seconds(st.st_birthtimespec);
+    timespec t = got.t;
+    return seconds(t);
+}
 
-// The marker's modification time is the creation time of the last screenshot handled.
-static void setMarker(const timespec* t) {
-    int fd = open(markerPath().c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    timespec both[2] = {t ? *t : timespec{0, UTIME_NOW}, t ? *t : timespec{0, UTIME_NOW}};
-    futimens(fd, both);
+// macOS stamps the capture time on the file and copies keep it, which tells a
+// copy of an old screenshot from a new one.
+static double takenAt(const std::string& p, const struct stat& st) {
+    timespec t;
+    ssize_t n = getxattr(p.c_str(), "com.apple.lastuseddate#PS", &t, sizeof t, 0, XATTR_NOFOLLOW);
+    return n == sizeof t ? seconds(t) : seconds(st.st_birthtimespec);
+}
+
+// ".shots" holds the watcher's start time and `lastPut`, then the inodes already handled.
+struct Seen {
+    double start = 0;
+    double lastPut = 0;  // capture time of the screenshot last put on the clipboard
+    std::vector<uint64_t> inodes;
+    std::string path() const { return gDir + "/.shots"; }
+    bool load() {
+        FILE* f = fopen(path().c_str(), "r");
+        if (!f) return false;
+        bool ok = fscanf(f, "%lf %lf", &start, &lastPut) == 2;
+        for (unsigned long long i; ok && fscanf(f, "%llu", &i) == 1;) inodes.push_back(i);
+        fclose(f);
+        return ok;
+    }
+    void save() const {
+        FILE* f = fopen(path().c_str(), "w");
+        if (!f) return;
+        fprintf(f, "%.6f %.6f\n", start, lastPut);
+        for (size_t i = inodes.size() > 256 ? inodes.size() - 256 : 0; i < inodes.size(); i++)
+            fprintf(f, "%llu\n", (unsigned long long)inodes[i]);
+        fclose(f);
+    }
+    bool has(uint64_t i) const { return std::find(inodes.begin(), inodes.end(), i) != inodes.end(); }
+    void add(uint64_t i) { inodes.push_back(i); save(); }
+};
+
+static const double kRecent = 600;     // seconds
+static const double kSameShot = 0.5;
+
+// The file's bytes, or null if it is unreadable or not completely written.
+static CFDataRef readImage(const std::string& p, CFStringRef type) {
+    int fd = open(p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0) return nullptr;
+    if (fstat(fd, &st) || st.st_size < 13 || st.st_size > kMaxClipBytes) { close(fd); return nullptr; }
+    CFMutableDataRef data = CFDataCreateMutable(nullptr, 0);
+    CFDataSetLength(data, st.st_size);
+    UInt8* b = CFDataGetMutableBytePtr(data);
+    off_t got = 0;
+    for (ssize_t n; got < st.st_size && (n = read(fd, b + got, st.st_size - got)) > 0;) got += n;
     close(fd);
+    // A PNG ends in an IEND chunk; without it the file is still being written.
+    if (got == st.st_size && (!CFEqual(type, CFSTR("public.png")) || !memcmp(b + got - 8, "IEND", 4)))
+        return data;
+    CFRelease(data);
+    return nullptr;
 }
 
-// Copies screenshots newer than the marker to the pasteboard and the history.
-static Result captureShots() {
-    struct stat mark;
+// Saves new screenshots to the history and puts the latest on the clipboard,
+// unless something was copied after it was taken. Returns kEmpty if one is still
+// being written and the folder should be looked at again.
+static Result captureShots(double lastCopy) {
+    PasteboardSynchronize(gBoard);  // so a copy made from here on shows as a change
+    Seen seen;
     std::string dir = shotDir();
-    DIR* d = dir.empty() || stat(markerPath().c_str(), &mark) ? nullptr : opendir(dir.c_str());
+    DIR* d = dir.empty() || !seen.load() ? nullptr : opendir(dir.c_str());
     if (!d) return kSkipped;
-    struct Shot { timespec born; std::string path; CFStringRef type; };
+    struct Shot { double added, taken; std::string path; CFStringRef type; struct stat st; };
     std::vector<Shot> shots;
+    bool again = false;
+    double t = now();
     while (dirent* e = readdir(d)) {
         CFStringRef type = e->d_name[0] == '.' ? nullptr : imageType(e->d_name);
         if (!type) continue;
-        std::string p = dir + "/" + e->d_name;
-        struct stat st;
-        if (lstat(p.c_str(), &st) || !S_ISREG(st.st_mode) ||
-            !newer(st.st_birthtimespec, mark.st_mtimespec) ||
-            getxattr(p.c_str(), "com.apple.metadata:kMDItemIsScreenCapture", nullptr, 0, 0,
-                     XATTR_NOFOLLOW) < 0) continue;
-        shots.push_back({st.st_birthtimespec, p, type});
+        Shot s = {0, 0, dir + "/" + e->d_name, type, {}};
+        if (lstat(s.path.c_str(), &s.st) || !S_ISREG(s.st.st_mode)) continue;
+        s.added = addedAt(s.path, s.st);
+        if (s.added < seen.start || t - s.added > kRecent || seen.has(s.st.st_ino)) continue;
+        if (getxattr(s.path.c_str(), "com.apple.metadata:kMDItemIsScreenCapture", nullptr, 0, 0,
+                     XATTR_NOFOLLOW) < 0) {
+            again |= t - s.added < 2;  // the tag may be about to be written
+            continue;
+        }
+        s.taken = takenAt(s.path, s.st);
+        if (s.added - s.taken > kRecent) { seen.add(s.st.st_ino); continue; }
+        shots.push_back(s);
     }
     closedir(d);
-    std::sort(shots.begin(), shots.end(), [](auto& a, auto& b) { return newer(b.born, a.born); });
+    std::sort(shots.begin(), shots.end(), [](auto& a, auto& b) { return a.added < b.added; });
 
-    Result result = kEmpty;
+    CFDataRef best = nullptr;
+    const Shot* bestShot = nullptr;
     for (auto& s : shots) {
-        int fd = open(s.path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        struct stat st;
-        if (fd < 0 || fstat(fd, &st)) { if (fd >= 0) close(fd); return kSkipped; }
-        if (st.st_size > kMaxClipBytes) { close(fd); setMarker(&s.born); continue; }
-        CFMutableDataRef data = CFDataCreateMutable(nullptr, 0);
-        CFDataSetLength(data, st.st_size);
-        UInt8* b = CFDataGetMutableBytePtr(data);
-        off_t got = 0;
-        for (ssize_t n; got < st.st_size && (n = read(fd, b + got, st.st_size - got)) > 0;) got += n;
-        close(fd);
-        // A PNG ends in an IEND chunk; without it the file is still being written.
-        bool whole = got == st.st_size && got > 12 &&
-                     (!CFEqual(s.type, CFSTR("public.png")) || !memcmp(b + got - 8, "IEND", 4));
-        if (!whole) { CFRelease(data); return kEmpty; }
-        bool put = !PasteboardClear(gBoard) &&
-                   !(PasteboardSynchronize(gBoard), PasteboardPutItemFlavor(
-                         gBoard, (PasteboardItemID)1, s.type, data, kPasteboardFlavorNoFlags));
-        CFRelease(data);
-        if (!put) return kSkipped;
-        PasteboardSynchronize(gBoard);
-        result = capture();
-        setMarker(&s.born);
+        CFDataRef data = readImage(s.path, s.type);
+        if (!data && t - seconds(s.st.st_mtimespec) < 5) { again = true; continue; }
+        seen.add(s.st.st_ino);
+        if (!data) continue;
+        save([&](FILE* f, uint64_t& hash) { return writeImage(f, hash, s.type, data); });
+        // With several displays macOS saves one file each, the main display
+        // first; that is the one to keep on the clipboard.
+        double since = bestShot ? bestShot->taken : seen.lastPut;
+        if (s.taken - since < kSameShot || s.taken < lastCopy || t - s.added > 30) {
+            CFRelease(data);
+            continue;
+        }
+        if (best) CFRelease(best);
+        best = data;
+        bestShot = &s;
     }
-    return result;
+    if (best && !(PasteboardSynchronize(gBoard) & kPasteboardModified) && !PasteboardClear(gBoard)) {
+        PasteboardSynchronize(gBoard);
+        CFDataRef mark = CFDataCreate(nullptr, (const UInt8*)"1", 1);
+        PasteboardPutItemFlavor(gBoard, (PasteboardItemID)1, CFSTR(kOwnFlavor), mark, kPasteboardFlavorNoFlags);
+        PasteboardPutItemFlavor(gBoard, (PasteboardItemID)1, bestShot->type, best, kPasteboardFlavorNoFlags);
+        CFRelease(mark);
+        seen.lastPut = bestShot->taken;
+        seen.save();
+    }
+    if (best) CFRelease(best);
+    return again ? kEmpty : kSaved;
 }
 
-// Watches the screenshot folder; called again when the picker opens, in case
-// the folder was changed in the Screenshot app.
+// Keeps the watch on the current screenshot folder. Called every few seconds
+// because the folder can be changed, replaced, or on a disk that comes and goes.
 static void watchShots() {
     static std::string current;
+    static struct stat watched;
     static dispatch_source_t source;
     std::string dir = shotDir();
-    if (dir == current) return;
+    struct stat st;
+    bool there = !dir.empty() && !stat(dir.c_str(), &st);
+    if (source && there && dir == current && st.st_ino == watched.st_ino && st.st_dev == watched.st_dev)
+        return;
     if (source) { dispatch_source_cancel(source); dispatch_release(source); source = nullptr; }
-    current.clear();
-    int fd = dir.empty() ? -1 : open(dir.c_str(), O_EVTONLY | O_CLOEXEC);
+    int fd = there ? open(dir.c_str(), O_EVTONLY | O_CLOEXEC) : -1;
     if (fd < 0) return;
     current = dir;
-    setMarker(nullptr);  // only screenshots taken from now on
+    watched = st;
     source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, fd, DISPATCH_VNODE_WRITE,
                                     dispatch_get_main_queue());
-    dispatch_source_set_event_handler(source, ^{ gShotTries = 3; gShotsChanged = true; });
+    dispatch_source_set_event_handler(source, ^{ gShotTries = 12; gShotsChanged = true; });
     dispatch_source_set_cancel_handler(source, ^{ close(fd); });
     dispatch_resume(source);
+    gShotTries = 1;  // anything that arrived while nothing was watching
 }
 
 // ---------------------------------------------------------------- children
 
 // Runs a program and calls `done` with its exit code on the main thread.
-static pid_t launch(const char* suffix, const char* arg, void (^done)(int)) {
+static pid_t launch(const char* suffix, const char* arg, const char* arg2, void (^done)(int)) {
     char self[PATH_MAX];
     uint32_t n = sizeof self;
     if (_NSGetExecutablePath(self, &n)) return 0;
     std::string path = std::string(self) + suffix;
-    char* argv[] = {(char*)path.c_str(), (char*)arg, nullptr};
+    char* argv[] = {(char*)path.c_str(), (char*)arg, (char*)arg2, nullptr};
     pid_t pid;
     if (posix_spawn(&pid, path.c_str(), nullptr, nullptr, argv, environ)) return 0;
     dispatch_source_t s = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, pid,
@@ -335,23 +443,34 @@ static pid_t launch(const char* suffix, const char* arg, void (^done)(int)) {
 // Clips are read in a short-lived child: the pasteboard library caches every
 // byte it reads, and exiting is the one sure way to hand that memory back.
 static void poll(CFRunLoopTimerRef, void*) {
+    static double before, changed;
+    double t = now();
     if (PasteboardSynchronize(gBoard) & kPasteboardModified) {
+        changed = before;  // some time since the previous look
         gTries = 4;
         gChanged = true;
     }
-    if (gCapture) return;
-    if (gTries <= 0) {
-        if (gShotTries <= 0) return;
+    before = t;
+    // Separate from clipboard captures, which must keep working while macOS is
+    // asking for access to the folder or a network disk hangs.
+    // Clipboard captures go first, so gLastCopy is up to date.
+    bool settled = gTries <= 0 && !gCapture;
+    if (gShotTries > 0 && !gShots && settled && !gPicker && t > gHoldShots) {
         gShotsChanged = false;
-        gCapture = launch("", "--screenshots", ^(int code) {
-            gCapture = 0;
+        char since[32];
+        snprintf(since, sizeof since, "%.6f", gLastCopy);
+        gShots = launch("", "--screenshots", since, ^(int code) {
+            gShots = 0;
             if (!gShotsChanged) gShotTries = code == kEmpty ? gShotTries - 1 : 0;
         });
-        return;
     }
+    static int ticks;
+    if (++ticks % 20 == 0) watchShots();
+    if (gTries <= 0 || gCapture) return;
     gChanged = false;
-    gCapture = launch("", "--capture", ^(int code) {
+    gCapture = launch("", "--capture", nullptr, ^(int code) {
         gCapture = 0;
+        if (code != kOwn) gLastCopy = std::max(gLastCopy, changed);
         if (gChanged) return;
         // An app may clear the pasteboard a moment before filling it: look again.
         gTries = code == kEmpty ? gTries - 1 : 0;
@@ -375,10 +494,10 @@ static void sendPaste() {
 
 static void togglePicker() {
     if (gPicker) { kill(gPicker, SIGTERM); return; }
-    watchShots();
-    gPicker = launch("Picker", nullptr, ^(int code) {
+    gPicker = launch("Picker", nullptr, nullptr, ^(int code) {
         gPicker = 0;
         if (code == kExitQuit) exit(0);
+        gHoldShots = now() + 1;
         if (code == kExitPaste)
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC),
                            dispatch_get_main_queue(), ^{ sendPaste(); });
@@ -391,27 +510,36 @@ static OSErr onQuit(const AppleEvent*, AppleEvent*, SRefCon) { exit(0); }
 
 static OSStatus onAppleEvent(EventHandlerCallRef, EventRef e, void*) { return AEProcessEvent(e); }
 
-static UInt32 pref(CFStringRef key, UInt32 fallback) {
-    Boolean ok = false;
-    CFIndex v = CFPreferencesGetAppIntegerValue(key, kCFPreferencesCurrentApplication, &ok);
-    return ok ? (UInt32)v : fallback;
+// Starts or stops the menu bar icon to match the setting.
+static void applyMenu() {
+    bool want = prefBool(CFSTR("menuBar"));
+    if (want && !gMenu) gMenu = launch("Menu", nullptr, nullptr, ^(int) { gMenu = 0; });
+    if (!want && gMenu) kill(gMenu, SIGTERM);
+}
+
+static void onSignal(int sig, void (^run)()) {
+    signal(sig, SIG_IGN);
+    dispatch_source_t s = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, sig, 0,
+                                                 dispatch_get_main_queue());
+    dispatch_source_set_event_handler(s, run);
+    dispatch_resume(s);
 }
 
 int main(int argc, char** argv) {
     gDir = storeDir();
-    bool firstRun = mkdir(gDir.c_str(), 0700) == 0;
+    mkdir(gDir.c_str(), 0700);
     CFStringRef board = kPasteboardClipboard;
     if (const char* n = getenv("FEATHERCLIP_PASTEBOARD"))
         board = CFStringCreateWithCString(nullptr, n, kCFStringEncodingUTF8);
     if (PasteboardCreate(board, &gBoard)) return 1;
     if (argc > 1 && !strcmp(argv[1], "--capture")) {
         PasteboardSynchronize(gBoard);
-        return capture();
+        return save(writeClip);
     }
-    if (argc > 1 && !strcmp(argv[1], "--screenshots")) return captureShots();
+    if (argc > 1 && !strcmp(argv[1], "--screenshots")) return captureShots(argc > 2 ? atof(argv[2]) : 0);
     int lock = open((gDir + "/.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) return 1;  // already running
-    gTries = 1;  // pick up whatever is on the pasteboard now
+    gTries = 1;       // pick up whatever is on the pasteboard now
 
     CFRunLoopTimerRef t = CFRunLoopTimerCreate(nullptr, CFAbsoluteTimeGetCurrent(), kPollSeconds,
                                                0, 0, poll, nullptr);
@@ -421,8 +549,8 @@ int main(int argc, char** argv) {
     EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
     InstallApplicationEventHandler(NewEventHandlerUPP(onHotKey), 1, &spec, nullptr, nullptr);
     EventHotKeyRef ref;
-    OSStatus err = RegisterEventHotKey(pref(CFSTR("hotkeyCode"), kVK_ANSI_C),
-                                       pref(CFSTR("hotkeyModifiers"), cmdKey | shiftKey),
+    OSStatus err = RegisterEventHotKey((UInt32)prefGet(CFSTR("hotkeyCode"), kVK_ANSI_C),
+                                       (UInt32)prefGet(CFSTR("hotkeyModifiers"), cmdKey | shiftKey),
                                        EventHotKeyID{'FCLP', 1}, GetApplicationEventTarget(), 0, &ref);
     if (err) fprintf(stderr, "Featherclip: hotkey unavailable (%d)\n", (int)err);
 
@@ -432,10 +560,21 @@ int main(int argc, char** argv) {
     EventTypeSpec ae = {kEventClassAppleEvent, kEventAppleEvent};
     InstallApplicationEventHandler(NewEventHandlerUPP(onAppleEvent), 1, &ae, nullptr, nullptr);
 
+    // Temp files left by a capture that was cut short.
+    if (DIR* d = opendir(gDir.c_str())) {
+        while (dirent* e = readdir(d))
+            if (!strncmp(e->d_name, ".tmp", 4)) unlink((gDir + "/" + e->d_name).c_str());
+        closedir(d);
+    }
+    Seen fresh;
+    fresh.start = now();  // only screenshots taken from now on
+    fresh.save();
     watchShots();
-    if (firstRun)
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(),
-                       ^{ if (!gPicker) togglePicker(); });
+
+    onSignal(SIGUSR1, ^{ togglePicker(); });  // from the menu bar icon
+    onSignal(SIGUSR2, ^{ applyMenu(); });     // the setting changed
+    applyMenu();
+    if (!prefBool(CFSTR("setupDone"))) launch("Picker", "--setup", nullptr, ^(int) { applyMenu(); });
     for (;;) {
         EventRef e = nullptr;
         if (ReceiveNextEvent(0, nullptr, kEventDurationForever, true, &e) || !e) continue;

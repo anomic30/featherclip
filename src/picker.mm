@@ -3,6 +3,8 @@
 #import <Cocoa/Cocoa.h>
 #import <ImageIO/ImageIO.h>
 #import <ServiceManagement/ServiceManagement.h>
+#include <signal.h>
+#include "prefs.h"
 #include "store.h"
 
 struct Clip {
@@ -115,6 +117,44 @@ static bool copyToPasteboard(const Clip& c, bool plain) {
     NSPasteboard* pb = n ? [NSPasteboard pasteboardWithName:@(n)] : NSPasteboard.generalPasteboard;
     [pb clearContents];
     return [pb writeObjects:items];
+}
+
+static void setLogin(bool on) {
+    SMAppService* s = SMAppService.mainAppService;
+    if ((s.status == SMAppServiceStatusEnabled) == on) return;
+    NSError* e = nil;
+    if (!(on ? [s registerAndReturnError:&e] : [s unregisterAndReturnError:&e]))
+        [SMAppService openSystemSettingsLoginItems];
+}
+
+// Shown once, the first time the app is opened.
+static void runSetup() {
+    NSString* path = NSBundle.mainBundle.bundlePath;
+    bool installed = ![path hasPrefix:@"/Volumes/"] && ![path containsString:@"/AppTranslocation/"];
+    NSAlert* a = [NSAlert new];
+    a.messageText = @"Welcome to Featherclip";
+    a.informativeText = installed
+        ? @"Press ⇧⌘C at any time to see everything you have copied."
+        : @"Press ⇧⌘C at any time to see everything you have copied.\n\nTo keep Featherclip, "
+           "quit it, drag it to your Applications folder and open it from there.";
+    [a addButtonWithTitle:@"Get Started"];
+    NSButton* bar = [NSButton checkboxWithTitle:@"Show in menu bar (uses about 13 MB more memory)" target:nil action:nil];
+    NSButton* login = [NSButton checkboxWithTitle:@"Start at login" target:nil action:nil];
+    bar.state = prefBool(CFSTR("menuBar"));
+    login.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled;
+    login.enabled = installed;
+    NSStackView* v = [NSStackView stackViewWithViews:@[bar, login]];
+    v.orientation = NSUserInterfaceLayoutOrientationVertical;
+    v.alignment = NSLayoutAttributeLeading;
+    v.frame = NSMakeRect(0, 0, MAX(230, v.fittingSize.width), v.fittingSize.height);
+    a.accessoryView = v;
+    [NSApp activateIgnoringOtherApps:YES];
+    [a runModal];
+    prefSet(CFSTR("menuBar"), bar.state == NSControlStateValueOn);
+    if (installed) {
+        setLogin(login.state == NSControlStateValueOn);
+        prefSet(CFSTR("setupDone"), true);  // otherwise ask again once it is in place
+    }
 }
 
 // ---------------------------------------------------------------- views
@@ -261,6 +301,9 @@ static bool copyToPasteboard(const Clip& c, bool plain) {
     face.image = [NSImage imageWithSystemSymbolName:@"ellipsis.circle" accessibilityDescription:@"Options"];
     NSMenuItem* login = [m addItemWithTitle:@"Start at login" action:@selector(toggleLogin) keyEquivalent:@""];
     login.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled;
+    NSMenuItem* bar = [m addItemWithTitle:@"Show in menu bar" action:@selector(toggleMenuBar) keyEquivalent:@""];
+    bar.state = prefBool(CFSTR("menuBar"));
+    bar.target = self;
     NSMenuItem* clear = [m addItemWithTitle:@"Clear history" action:nil keyEquivalent:@""];
     clear.submenu = [NSMenu new];
     [clear.submenu addItemWithTitle:@"Delete all unpinned clips" action:@selector(clearAll) keyEquivalent:@""].target = self;
@@ -271,11 +314,12 @@ static bool copyToPasteboard(const Clip& c, bool plain) {
 }
 
 - (void)toggleLogin {
-    SMAppService* s = SMAppService.mainAppService;
-    NSError* e = nil;
-    BOOL ok = s.status == SMAppServiceStatusEnabled ? [s unregisterAndReturnError:&e]
-                                                    : [s registerAndReturnError:&e];
-    if (!ok) [SMAppService openSystemSettingsLoginItems];
+    setLogin(SMAppService.mainAppService.status != SMAppServiceStatusEnabled);
+    exit(kExitNothing);
+}
+- (void)toggleMenuBar {
+    prefSet(CFSTR("menuBar"), !prefBool(CFSTR("menuBar")));
+    if (getppid() > 1) kill(getppid(), SIGUSR2);
     exit(kExitNothing);
 }
 - (void)quit { exit(kExitQuit); }
@@ -409,11 +453,12 @@ static bool copyToPasteboard(const Clip& c, bool plain) {
 }
 @end
 
-int main() {
+int main(int argc, char** argv) {
     @autoreleasepool {
         gDir = storeDir();
         [NSApplication sharedApplication];
         NSApp.activationPolicy = NSApplicationActivationPolicyAccessory;
+        if (argc > 1 && !strcmp(argv[1], "--setup")) { runSetup(); return 0; }
         App* app = [App new];
         NSApp.delegate = app;
         [NSApp run];
