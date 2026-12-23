@@ -29,6 +29,7 @@ static bool gOpen;  // the picker is on screen, not just waiting in the backgrou
 static int gTries;      // captures still to attempt for the current change
 static bool gChanged;   // pasteboard changed while a capture was running
 static int gShotTries;  // same pair, for the screenshot folder
+static const int kShotTries = 16;
 static bool gShotsChanged;
 static double gLastCopy;   // when something other than our screenshots was copied
 static double gPickerClosed, gPickerUsed;
@@ -463,6 +464,8 @@ static Result captureShots(double lastCopy) {
     return again ? kEmpty : kSaved;
 }
 
+static void poll(CFRunLoopTimerRef, void*);
+
 // Keeps the watch on the current screenshot folder. Called every few seconds
 // because the folder can be changed, replaced, or on a disk that comes and goes.
 static void watchShots() {
@@ -489,7 +492,11 @@ static void watchShots() {
             watched = st;
             source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, fd, DISPATCH_VNODE_WRITE,
                                             dispatch_get_main_queue());
-            dispatch_source_set_event_handler(source, ^{ gShotTries = 12; gShotsChanged = true; });
+            dispatch_source_set_event_handler(source, ^{
+                gShotTries = kShotTries;
+                gShotsChanged = true;
+                poll(nullptr, nullptr);  // at once, rather than at the next look
+            });
             dispatch_source_set_cancel_handler(source, ^{ close(fd); });
             dispatch_resume(source);
             gShotTries = 1;  // anything that arrived while nothing was watching
@@ -548,7 +555,12 @@ static void poll(CFRunLoopTimerRef, void*) {
         snprintf(since, sizeof since, "%.6f", gLastCopy);
         gShots = launch("", "--screenshots", since, ^(int code) {
             gShots = 0;
-            if (!gShotsChanged) gShotTries = code == kEmpty ? gShotTries - 1 : 0;
+            if (gShotsChanged) { poll(nullptr, nullptr); return; }  // the folder changed meanwhile
+            gShotTries = code == kEmpty ? gShotTries - 1 : 0;
+            // Usually ready a moment later, so the first few looks come quickly.
+            if (gShotTries > kShotTries - 5)
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC),
+                               dispatch_get_main_queue(), ^{ poll(nullptr, nullptr); });
         });
     }
     if (gPicker && !gOpen && t - gPickerUsed > kKeepPicker) {
