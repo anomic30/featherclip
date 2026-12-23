@@ -1,6 +1,7 @@
 // The always-running half. Deliberately avoids AppKit: it only polls the
 // pasteboard, streams new clips to disk, and launches the picker on a hotkey.
 #include <Carbon/Carbon.h>
+#include <ImageIO/ImageIO.h>
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
 #include <signal.h>
@@ -28,6 +29,7 @@ static bool gChanged;   // pasteboard changed while a capture was running
 static int gShotTries;  // same pair, for the screenshot folder
 static bool gShotsChanged;
 static double gLastCopy;   // when something other than our screenshots was copied
+static double gPickerClosed;
 static double gHoldShots;  // no screenshots before this time; a paste is under way
 
 // Marks clipboard content we put there ourselves and have already saved.
@@ -71,6 +73,56 @@ static void addHash(uint64_t& h, const UInt8* p, uint64_t n) {
     h = (h ^ n) * 1099511628211ull;
 }
 
+// Hashes what an image looks like. macOS copies a screenshot and saves it as a
+// file with different compression, and those must count as the same clip.
+static void addImageHash(uint64_t& h, CFDataRef data) {
+    CGImageSourceRef src = CGImageSourceCreateWithData(data, nullptr);
+    CGImageRef img = src ? CGImageSourceCreateImageAtIndex(src, 0, nullptr) : nullptr;
+    size_t w = img ? CGImageGetWidth(img) : 0, rows = img ? CGImageGetHeight(img) : 0;
+    CGContextRef ctx = nullptr;
+    if (w && rows && w * rows <= 100'000'000) {
+        CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        ctx = CGBitmapContextCreate(nullptr, w, rows, 8, w * 4, rgb,
+                                    (uint32_t)kCGImageAlphaPremultipliedLast);
+        CGColorSpaceRelease(rgb);
+    }
+    if (ctx) {
+        CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+        CGContextDrawImage(ctx, CGRectMake(0, 0, w, rows), img);
+        addHash(h, (const UInt8*)CGBitmapContextGetData(ctx), w * 4 * rows);
+        addHash(h, (const UInt8*)&w, sizeof w);
+        CGContextRelease(ctx);
+    } else {
+        addHash(h, CFDataGetBytePtr(data), CFDataGetLength(data));
+    }
+    if (img) CGImageRelease(img);
+    if (src) CFRelease(src);
+}
+
+#define kScreenshotApp "com.apple.screenshot.launcher"
+
+// Bundle ID of the app in front, which is almost always the one that copied.
+static std::string frontApp() {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"  // the replacement needs AppKit
+    ProcessSerialNumber psn;
+    if (GetFrontProcess(&psn)) return "";
+    CFDictionaryRef d = ProcessInformationCopyDictionary(&psn, kProcessDictionaryIncludeAllInformationMask);
+#pragma clang diagnostic pop
+    if (!d) return "";
+    CFTypeRef id = CFDictionaryGetValue(d, kCFBundleIdentifierKey);
+    std::string out = id && CFGetTypeID(id) == CFStringGetTypeID() ? str((CFStringRef)id) : "";
+    CFRelease(d);
+    return out;
+}
+
+// macOS labels its screenshots in the image's own metadata.
+static bool isScreenshot(CFDataRef png) {
+    static const char label[] = "ASCII\0\0\0Screenshot";
+    size_t n = std::min<size_t>(CFDataGetLength(png), 65536);
+    return memmem(CFDataGetBytePtr(png), n, label, sizeof label - 1) != nullptr;
+}
+
 enum Result { kSaved, kEmpty, kSkipped, kOwn };
 
 static Result writeClip(FILE* f, uint64_t& hash) {
@@ -80,6 +132,7 @@ static Result writeClip(FILE* f, uint64_t& hash) {
     // Look for opt-out markers before reading any content.
     std::vector<std::vector<std::string>> all;
     std::vector<PasteboardItemID> ids;
+    std::string source = frontApp();
     for (ItemCount i = 1; i <= items; i++) {
         PasteboardItemID id;
         CFArrayRef fl = nullptr;
@@ -90,6 +143,14 @@ static Result writeClip(FILE* f, uint64_t& hash) {
             CFStringRef name = (CFStringRef)CFArrayGetValueAtIndex(fl, k);
             std::string t = str(name);
             if (isPrivate(t)) { CFRelease(fl); return kSkipped; }
+            if (t == kSourceFlavor) {
+                CFDataRef v = nullptr;
+                if (!PasteboardCopyItemFlavorData(gBoard, id, name, &v) && v) {
+                    source.assign((const char*)CFDataGetBytePtr(v), std::min<CFIndex>(CFDataGetLength(v), 255));
+                    CFRelease(v);
+                }
+                continue;
+            }
             if (t == kOwnFlavor) { CFRelease(fl); return kOwn; }
             PasteboardFlavorFlags flags = 0;
             PasteboardGetItemFlavorFlags(gBoard, id, name, &flags);
@@ -142,7 +203,12 @@ static Result writeClip(FILE* f, uint64_t& hash) {
                         h.mainOff = at;
                         h.mainLen = dl;
                     }
-                    addHash(hash, bytes, len);
+                    if (kindOf(t) == kImage) {
+                        addImageHash(hash, data);
+                        if (isScreenshot(data)) source = kScreenshotApp;
+                    } else {
+                        addHash(hash, bytes, len);
+                    }
                 }
                 if (!ok) { CFRelease(data); return kSkipped; }
                 total += len;
@@ -157,6 +223,8 @@ static Result writeClip(FILE* f, uint64_t& hash) {
         fseek(f, end, SEEK_SET);
     }
     if (h.kind == kNone) return kEmpty;
+    h.sourceLen = (uint32_t)source.size();
+    if (!put(f, source.data(), source.size())) return kSkipped;
     fseek(f, 0, SEEK_SET);
     return put(f, &h, sizeof h) && fflush(f) == 0 ? kSaved : kSkipped;
 }
@@ -166,11 +234,12 @@ static Result writeImage(FILE* f, uint64_t& hash, CFStringRef type, CFDataRef da
     std::string t = str(type);
     uint32_t count = 1, nl = (uint32_t)t.size();
     uint64_t dl = CFDataGetLength(data);
-    Header h = {{'F', 'C', 'L', '1'}, kImage, sizeof(Header) + 16 + nl, dl, 1, 0};
+    Header h = {{'F', 'C', 'L', '1'}, kImage, sizeof(Header) + 16 + nl, dl, 1, sizeof kScreenshotApp - 1};
     hash = kHashStart;
-    addHash(hash, CFDataGetBytePtr(data), dl);
+    addImageHash(hash, data);
     return put(f, &h, sizeof h) && put(f, &count, 4) && put(f, &nl, 4) && put(f, &dl, 8) &&
-           put(f, t.data(), nl) && put(f, CFDataGetBytePtr(data), dl) ? kSaved : kSkipped;
+           put(f, t.data(), nl) && put(f, CFDataGetBytePtr(data), dl) &&
+           put(f, kScreenshotApp, h.sourceLen) ? kSaved : kSkipped;
 }
 
 static void prune() {
@@ -497,7 +566,8 @@ static void togglePicker() {
     gPicker = launch("Picker", nullptr, nullptr, ^(int code) {
         gPicker = 0;
         if (code == kExitQuit) exit(0);
-        gHoldShots = now() + 1;
+        gPickerClosed = now();
+        gHoldShots = gPickerClosed + 1;
         if (code == kExitPaste)
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC),
                            dispatch_get_main_queue(), ^{ sendPaste(); });
@@ -571,7 +641,9 @@ int main(int argc, char** argv) {
     fresh.save();
     watchShots();
 
-    onSignal(SIGUSR1, ^{ togglePicker(); });  // from the menu bar icon
+    // From the menu bar icon. The click may already have closed the picker by
+    // taking its focus; it should then stay closed.
+    onSignal(SIGUSR1, ^{ if (now() - gPickerClosed > 0.3) togglePicker(); });
     onSignal(SIGUSR2, ^{ applyMenu(); });     // the setting changed
     applyMenu();
     if (!prefBool(CFSTR("setupDone"))) launch("Picker", "--setup", nullptr, ^(int) { applyMenu(); });

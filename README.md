@@ -16,7 +16,8 @@ A clipboard history for macOS built to use as little memory as possible.
    System Settings → Privacy & Security, scroll down and click **Open Anyway**.
 4. Choose whether to show it in the menu bar and start it at login.
 
-Press ⇧⌘C, or open the app again, to show the history. Both choices, "Clear
+Press ⇧⌘C, click the menu bar icon, or open the app again, to show the history.
+Right-click the menu bar icon to hide it or quit. Both choices, "Clear
 history" and "Quit" are also in the ⋯ menu there. Needs macOS 13 or later.
 
 To build it yourself: `make`, then copy `build/Featherclip.app` to Applications.
@@ -38,7 +39,10 @@ to let Featherclip read the folder your screenshots go to.
 
 ## Keys
 
-↩ paste · ⇧↩ paste as plain text · ⌘1–9 paste that row · ⌥P pin · ⌥⌫ delete · esc close
+Point at a clip for half a second, or move to it with the arrow keys, to see all
+of it. The icon on the left is the app it was copied from.
+
+↩ paste with formatting · ⇧↩ paste as plain text · ⌘1–9 paste that row · ⌥P pin · ⌥⌫ delete · esc close
 
 ## Limits
 

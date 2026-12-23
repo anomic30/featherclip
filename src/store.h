@@ -5,6 +5,8 @@
 //
 //   Header | item*            item = u32 flavorCount | flavor*
 //                             flavor = u32 nameLen | u64 dataLen | name | data
+//
+// followed by the bundle ID of the app it was copied from, if known.
 #pragma once
 #include <dirent.h>
 #include <fcntl.h>
@@ -25,8 +27,12 @@ struct Header {
     char magic[4];
     uint32_t kind;
     uint64_t mainOff, mainLen;  // the bytes shown and searched
-    uint32_t items, reserved;
+    uint32_t items, sourceLen;
 };
+
+// Says which app copied something (nspasteboard.org). The picker writes it too,
+// so a clip that is used again keeps its original source.
+#define kSourceFlavor "org.nspasteboard.source"
 
 enum { kExitNothing = 0, kExitPaste = 10, kExitQuit = 11 };
 

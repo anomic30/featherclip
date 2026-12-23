@@ -11,12 +11,43 @@ static NSImage* symbol() {
     return i;
 }
 
-@interface Menu : NSObject
+@interface Menu : NSObject <NSApplicationDelegate>
 @end
-@implementation Menu
+@implementation Menu {
+    NSStatusItem* _item;
+    NSMenu* _options;
+}
+- (instancetype)init {
+    self = [super init];
+    _options = [NSMenu new];
+    [_options addItemWithTitle:@"Hide menu bar icon" action:@selector(hide) keyEquivalent:@""].target = self;
+    [_options addItemWithTitle:@"Quit Featherclip" action:@selector(quit) keyEquivalent:@""].target = self;
+    _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
+    _item.button.image = symbol();
+    _item.button.target = self;
+    _item.button.action = @selector(clicked);
+    [_item.button sendActionOn:NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown];
+    return self;
+}
+// Click opens the history; right-click or Control-click shows the options.
+- (void)clicked {
+    NSEvent* e = NSApp.currentEvent;
+    if (e.type != NSEventTypeRightMouseDown && !(e.modifierFlags & NSEventModifierFlagControl)) {
+        [self open];
+        return;
+    }
+    _item.menu = _options;
+    [_item.button performClick:nil];
+    _item.menu = nil;
+}
 - (void)open { kill(getppid(), SIGUSR1); }
 - (void)hide { prefSet(CFSTR("menuBar"), false); kill(getppid(), SIGUSR2); }
 - (void)quit { kill(getppid(), SIGTERM); }
+
+// Sharing the app's bundle, this process may get the system's "open again" and
+// "quit" requests in place of the watcher, so pass them on.
+- (BOOL)applicationShouldHandleReopen:(NSApplication*)a hasVisibleWindows:(BOOL)v { [self open]; return NO; }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication*)a { [self quit]; return NSTerminateNow; }
 @end
 
 int main() {
@@ -30,14 +61,8 @@ int main() {
 
         [NSApplication sharedApplication];
         NSApp.activationPolicy = NSApplicationActivationPolicyAccessory;
-        Menu* target = [Menu new];
-        NSStatusItem* item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-        item.button.image = symbol();
-        item.menu = [NSMenu new];
-        [item.menu addItemWithTitle:@"Open clipboard history" action:@selector(open) keyEquivalent:@""].target = target;
-        [item.menu addItem:NSMenuItem.separatorItem];
-        [item.menu addItemWithTitle:@"Hide menu bar icon" action:@selector(hide) keyEquivalent:@""].target = target;
-        [item.menu addItemWithTitle:@"Quit Featherclip" action:@selector(quit) keyEquivalent:@""].target = target;
+        Menu* menu __attribute__((objc_precise_lifetime)) = [Menu new];
+        NSApp.delegate = menu;
         [NSApp run];
     }
 }

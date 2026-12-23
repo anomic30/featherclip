@@ -30,7 +30,8 @@ static bool load(const std::string& name, Clip& c) {
     if (m == MAP_FAILED) return false;
     c = {name, (const char*)m, (size_t)st.st_size};
     const Header* h = c.h();
-    if (memcmp(h->magic, "FCL1", 4) || h->mainOff > c.size || h->mainLen > c.size - h->mainOff) {
+    if (memcmp(h->magic, "FCL1", 4) || h->mainOff > c.size || h->mainLen > c.size - h->mainOff ||
+        h->sourceLen > c.size - sizeof(Header)) {
         munmap(m, c.size);
         return false;
     }
@@ -45,6 +46,50 @@ static void loadAll() {
     }
     gClips = pinned;
     gClips.insert(gClips.end(), rest.begin(), rest.end());
+}
+
+// The app a clip was copied from.
+struct Source { NSString* id; NSString* name; NSImage* icon; };
+
+static Source sourceOf(const Clip& c) {
+    static NSMutableDictionary<NSString*, NSArray*>* cache = [NSMutableDictionary new];
+    uint32_t n = c.h()->sourceLen;
+    NSString* id = n ? [[NSString alloc] initWithBytes:c.map + c.size - n length:n encoding:NSUTF8StringEncoding] : nil;
+    if (!id) return {};
+    NSArray* hit = cache[id];
+    if (!hit) {
+        NSURL* u = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:id];
+        NSString* name = u ? [NSFileManager.defaultManager displayNameAtPath:u.path] : nil;
+        if ([name hasSuffix:@".app"]) name = name.stringByDeletingPathExtension;
+        hit = cache[id] = u ? @[name, [NSWorkspace.sharedWorkspace iconForFile:u.path]] : @[];
+    }
+    return hit.count ? Source{id, hit[0], hit[1]} : Source{id, nil, nil};
+}
+
+// Reads an image clip scaled to fit `maxPx`. Safe on any thread: it uses its own
+// mapping, so a reload cannot pull the data away.
+static NSImage* decode(const std::string& name, int maxPx, NSString** dims) {
+    Clip c;
+    if (!load(name, c)) return nil;
+    CFDataRef d = CFDataCreateWithBytesNoCopy(nullptr, (const UInt8*)c.main(), c.h()->mainLen, kCFAllocatorNull);
+    CGImageRef img = nullptr;
+    if (CGImageSourceRef s = CGImageSourceCreateWithData(d, nullptr)) {
+        NSDictionary* p = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(s, 0, nullptr));
+        *dims = [NSString stringWithFormat:@"%@ × %@", p[@"PixelWidth"], p[@"PixelHeight"]];
+        img = CGImageSourceCreateThumbnailAtIndex(s, 0, (__bridge CFDictionaryRef)@{
+            (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (id)kCGImageSourceShouldCacheImmediately: @YES,
+            (id)kCGImageSourceThumbnailMaxPixelSize: @(maxPx)});
+        CFRelease(s);
+    }
+    CFRelease(d);
+    munmap((void*)c.map, c.size);
+    if (!img) return nil;
+    NSImage* image = [[NSImage alloc] initWithCGImage:img
+        size:NSMakeSize(CGImageGetWidth(img) / 2.0, CGImageGetHeight(img) / 2.0)];
+    CGImageRelease(img);
+    return image;
 }
 
 static NSURL* fileURL(const Clip& c) {
@@ -113,6 +158,8 @@ static bool copyToPasteboard(const Clip& c, bool plain) {
         if (any) [items addObject:item];
     }
     if (!items.count) return false;
+    NSString* source = sourceOf(c).id ?: @"";
+    [items[0] setData:[source dataUsingEncoding:NSUTF8StringEncoding] forType:@kSourceFlavor];
     const char* n = getenv("FEATHERCLIP_PASTEBOARD");
     NSPasteboard* pb = n ? [NSPasteboard pasteboardWithName:@(n)] : NSPasteboard.generalPasteboard;
     [pb clearContents];
@@ -173,19 +220,23 @@ static void runSetup() {
 
 @interface Cell : NSTableCellView
 @property NSTextField* key;
+@property NSImageView* app;
+@property NSLayoutConstraint *thumbWidth, *thumbGap;
 @property int clip;
 @end
 @implementation Cell
 - (instancetype)initWithFrame:(NSRect)f {
     self = [super initWithFrame:f];
     NSImageView* iv = [NSImageView new];
+    _app = [NSImageView new];
+    _app.imageScaling = NSImageScaleProportionallyUpOrDown;
     NSTextField* tf = [NSTextField labelWithString:@""];
     _key = [NSTextField labelWithString:@""];
     tf.lineBreakMode = NSLineBreakByTruncatingTail;
     _key.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
     _key.textColor = NSColor.secondaryLabelColor;
     iv.imageScaling = NSImageScaleProportionallyDown;
-    for (NSView* v in @[iv, tf, _key]) {
+    for (NSView* v in @[_app, iv, tf, _key]) {
         v.translatesAutoresizingMaskIntoConstraints = NO;
         [self addSubview:v];
         [v.centerYAnchor constraintEqualToAnchor:self.centerYAnchor].active = YES;
@@ -193,8 +244,11 @@ static void runSetup() {
     [tf setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
     [_key setContentHuggingPriority:999 forOrientation:NSLayoutConstraintOrientationHorizontal];
     [NSLayoutConstraint activateConstraints:@[
-        [iv.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:4],
-        [iv.widthAnchor constraintLessThanOrEqualToConstant:90],
+        [_app.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:2],
+        [_app.widthAnchor constraintEqualToConstant:18],
+        [_app.heightAnchor constraintEqualToConstant:18],
+        _thumbGap = [iv.leadingAnchor constraintEqualToAnchor:_app.trailingAnchor],
+        _thumbWidth = [iv.widthAnchor constraintEqualToConstant:0],
         [iv.heightAnchor constraintLessThanOrEqualToAnchor:self.heightAnchor constant:-6],
         [tf.leadingAnchor constraintEqualToAnchor:iv.trailingAnchor constant:8],
         [_key.leadingAnchor constraintGreaterThanOrEqualToAnchor:tf.trailingAnchor constant:8],
@@ -203,6 +257,95 @@ static void runSetup() {
     self.imageView = iv;
     self.textField = tf;
     return self;
+}
+@end
+
+// Expanded view of one clip, beside the list. Never takes the keyboard.
+@interface Preview : NSPanel
+@end
+@implementation Preview {
+    NSImageView* _image;
+    NSScrollView* _scroll;
+    NSTextView* _text;
+    NSTextField* _info;
+}
+static const CGFloat kPreviewW = 340, kPreviewMaxH = 420, kInfoH = 40, kPad = 12;
+
+- (instancetype)init {
+    self = [super initWithContentRect:NSMakeRect(0, 0, kPreviewW, 200)
+        styleMask:NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView
+        backing:NSBackingStoreBuffered defer:NO];
+    self.title = @"Preview";
+    self.titleVisibility = NSWindowTitleHidden;
+    self.titlebarAppearsTransparent = YES;
+    self.movable = NO;
+    self.hidesOnDeactivate = NO;
+    self.animationBehavior = NSWindowAnimationBehaviorNone;
+    self.level = NSPopUpMenuWindowLevel;
+    self.releasedWhenClosed = NO;
+    NSVisualEffectView* bg = [NSVisualEffectView new];
+    bg.material = NSVisualEffectMaterialMenu;
+    bg.state = NSVisualEffectStateActive;
+    self.contentView = bg;
+    _image = [NSImageView new];
+    _image.imageScaling = NSImageScaleProportionallyUpOrDown;
+    _text = [NSTextView textViewUsingTextLayoutManager:NO];  // showText: measures with layoutManager
+    _text.frame = NSMakeRect(0, 0, kPreviewW - 2 * kPad, 10);
+    _text.editable = _text.selectable = NO;
+    _text.drawsBackground = NO;
+    _text.textContainerInset = NSZeroSize;
+    _text.textContainer.lineFragmentPadding = 0;
+    _text.verticallyResizable = YES;
+    _text.horizontallyResizable = NO;
+    _text.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
+    _text.autoresizingMask = NSViewNotSizable;
+    _text.textContainer.containerSize = NSMakeSize(kPreviewW - 2 * kPad, CGFLOAT_MAX);
+    _text.textContainer.widthTracksTextView = YES;
+    _scroll = [NSScrollView new];
+    _scroll.automaticallyAdjustsContentInsets = NO;
+    _scroll.drawsBackground = NO;
+    _scroll.hasVerticalScroller = YES;
+    _scroll.documentView = _text;
+    _info = [NSTextField wrappingLabelWithString:@""];
+    _info.selectable = NO;
+    _info.maximumNumberOfLines = 2;
+    _info.font = [NSFont systemFontOfSize:11];
+    _info.textColor = NSColor.secondaryLabelColor;
+    for (NSView* v in @[_image, _scroll, _info]) [bg addSubview:v];
+    return self;
+}
+- (BOOL)canBecomeKeyWindow { return NO; }
+
+// Sizes to the content, then sits left of `list` level with the row, or right
+// of it when there is no room.
+- (void)showContent:(NSView*)view height:(CGFloat)h info:(NSString*)info beside:(NSWindow*)list top:(CGFloat)top {
+    h = MAX(20, MIN(h, kPreviewMaxH));
+    CGFloat total = h + kInfoH + 2 * kPad + 4;
+    NSRect v = NSInsetRect(list.screen.visibleFrame, 8, 8), l = list.frame;
+    CGFloat x = NSMinX(l) - kPreviewW - 6;
+    if (x < NSMinX(v)) x = NSMaxX(l) + 6;
+    CGFloat y = MAX(NSMinY(v), MIN(top - total, NSMaxY(v) - total));
+    [self setFrame:NSMakeRect(x, y, kPreviewW, total) display:NO];
+    view.frame = NSMakeRect(kPad, kPad + kInfoH + 4, kPreviewW - 2 * kPad, h);
+    _info.stringValue = info;
+    _info.frame = NSMakeRect(kPad, kPad - 4, kPreviewW - 2 * kPad, kInfoH);
+    _image.hidden = view != _image;
+    _scroll.hidden = view != _scroll;
+    if (!self.visible) [list addChildWindow:self ordered:NSWindowAbove];
+}
+- (void)showText:(NSString*)s info:(NSString*)info beside:(NSWindow*)list top:(CGFloat)top {
+    [_text.textStorage setAttributedString:[[NSAttributedString alloc] initWithString:s attributes:@{
+        NSFontAttributeName: [NSFont systemFontOfSize:13], NSForegroundColorAttributeName: NSColor.labelColor}]];
+    [_text setFrameSize:NSMakeSize(kPreviewW - 2 * kPad, 10)];
+    [_text.layoutManager ensureLayoutForTextContainer:_text.textContainer];
+    CGFloat h = ceil([_text.layoutManager usedRectForTextContainer:_text.textContainer].size.height);
+    [self showContent:_scroll height:h info:info beside:list top:top];
+    [_text scrollPoint:NSZeroPoint];
+}
+- (void)showImage:(NSImage*)i info:(NSString*)info beside:(NSWindow*)list top:(CGFloat)top {
+    _image.image = i;
+    CGFloat w = MIN(i.size.width, kPreviewW - 2 * kPad);
+    [self showContent:_image height:i.size.height * w / i.size.width info:info beside:list top:top];
 }
 @end
 
@@ -215,6 +358,9 @@ static void runSetup() {
     NSSearchField* _search;
     NSTableView* _table;
     NSTextField* _empty;
+    Preview* _preview;
+    NSPoint _lastMouse;
+    NSInteger _previewRow;  // shown or about to be; -1 for none
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification*)n {
@@ -242,7 +388,8 @@ static void runSetup() {
     _search.delegate = self;
     [bg addSubview:_search];
 
-    NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 34, W, H - 84)];
+    NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 34, W, H - 78)];
+    scroll.automaticallyAdjustsContentInsets = NO;  // no gap for the hidden title bar
     scroll.drawsBackground = NO;
     scroll.hasVerticalScroller = YES;
     _table = [[NSTableView alloc] initWithFrame:scroll.bounds];
@@ -260,6 +407,8 @@ static void runSetup() {
     scroll.documentView = _table;
     [bg addSubview:scroll];
     [_table sizeLastColumnToFit];
+    [_table addTrackingArea:[[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseMoved | NSTrackingActiveAlways | NSTrackingInVisibleRect owner:self userInfo:nil]];
 
     _empty = [NSTextField labelWithString:@""];
     _empty.textColor = NSColor.secondaryLabelColor;
@@ -291,6 +440,7 @@ static void runSetup() {
     NSRect v = NSInsetRect(screen.visibleFrame, 8, 8);
     [_panel setFrameOrigin:NSMakePoint(MAX(NSMinX(v), MIN(m.x, NSMaxX(v) - W)),
                                        MAX(NSMinY(v), MIN(m.y - H, NSMaxY(v) - H)))];
+    _lastMouse = m;
     [_panel makeKeyAndOrderFront:nil];
     [_panel makeFirstResponder:_search];
 }
@@ -339,6 +489,7 @@ static void runSetup() {
     [self filter:row];
 }
 - (void)filter:(NSInteger)row {
+    [self hidePreview];
     NSString* q = _search.stringValue;
     gShown.clear();
     for (int i = 0; i < (int)gClips.size(); i++)
@@ -354,6 +505,78 @@ static void runSetup() {
     [_table selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
     [_table scrollRowToVisible:row];
 }
+// Highlights the row under the pointer, but only when the pointer really moved,
+// so it does not fight the arrow keys.
+- (void)mouseMoved:(NSEvent*)e {
+    NSPoint at = [_panel convertPointToScreen:e.locationInWindow];
+    if (NSEqualPoints(at, _lastMouse)) return;
+    _lastMouse = at;
+    NSInteger row = [_table rowAtPoint:[_table convertPoint:e.locationInWindow fromView:nil]];
+    if (row < 0 || row == _previewRow) return;
+    [_table selectRowIndexes:[NSIndexSet indexSetWithIndex:row] byExtendingSelection:NO];
+    [self previewSoon];
+}
+
+// ---- preview
+
+- (void)hidePreview {
+    _previewRow = -1;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(showPreview) object:nil];
+    if (!_preview.visible) return;
+    [_panel removeChildWindow:_preview];
+    [_preview orderOut:nil];
+}
+- (void)previewSoon {
+    _previewRow = _table.selectedRow;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(showPreview) object:nil];
+    [self performSelector:@selector(showPreview) withObject:nil afterDelay:_preview.visible ? 0.08 : 0.5];
+}
+- (void)showPreview {
+    NSInteger row = _table.selectedRow;
+    if (row < 0 || row >= (NSInteger)gShown.size()) return;
+    const Clip& c = gClips[gShown[row]];
+    if (!_preview) _preview = [Preview new];
+    NSRect r = [_panel convertRectToScreen:[_table convertRect:[_table rectOfRow:row] toView:nil]];
+    CGFloat top = MIN(NSMaxY(r), NSMaxY(_panel.frame));
+
+    NSDateFormatter* f = [NSDateFormatter new];
+    f.dateStyle = NSDateFormatterMediumStyle;
+    f.timeStyle = NSDateFormatterShortStyle;
+    f.doesRelativeDateFormatting = YES;
+    NSString* when = [f stringFromDate:[NSDate dateWithTimeIntervalSince1970:
+        strtoull(c.name.substr(0, 16).c_str(), nullptr, 16) / 1e6]];
+    NSString* app = sourceOf(c).name;
+    NSString* line = app ? [NSString stringWithFormat:@"Copied from %@\n%@", app, when]
+                         : [@"Copied " stringByAppendingString:when];
+    if (c.h()->kind == kImage) {
+        std::string name = c.name;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSString* dims = nil;
+            NSImage* i = decode(name, 1000, &dims);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSInteger now = self->_table.selectedRow;
+                if (!i || now < 0 || now >= (NSInteger)gShown.size() || gClips[gShown[now]].name != name) return;
+                [self->_preview showImage:i info:[NSString stringWithFormat:@"%@  ·  %@", line, dims]
+                                   beside:self->_panel top:top];
+            });
+        });
+        return;
+    }
+    NSString* s;
+    if (c.h()->kind == kFile) {
+        s = fileURL(c).path ?: title(c);
+        if (c.h()->items > 1) s = [s stringByAppendingFormat:@"\nand %u more", c.h()->items - 1];
+    } else {
+        s = [[NSString alloc] initWithBytes:c.main() length:c.h()->mainLen encoding:NSUTF8StringEncoding] ?: title(c);
+        line = [line stringByAppendingFormat:@"  ·  %@ characters",
+                [NSNumberFormatter localizedStringFromNumber:@(s.length) numberStyle:NSNumberFormatterDecimalStyle]];
+        const NSUInteger most = 20000;  // enough to read, quick to lay out
+        if (s.length > most)
+            s = [[s substringToIndex:[s rangeOfComposedCharacterSequenceAtIndex:most].location] stringByAppendingString:@"…"];
+    }
+    [_preview showText:s info:line beside:_panel top:top];
+}
+
 - (void)controlTextDidChange:(NSNotification*)n { [self filter:0]; }
 - (NSInteger)numberOfRowsInTableView:(NSTableView*)t { return gShown.size(); }
 - (CGFloat)tableView:(NSTableView*)t heightOfRow:(NSInteger)r {
@@ -369,38 +592,26 @@ static void runSetup() {
     v.textField.stringValue = title(c);
     NSString* key = r < 9 ? [NSString stringWithFormat:@"⌘%ld", (long)r + 1] : @"";
     v.key.stringValue = isPinned(c.name) ? [@"Pinned  " stringByAppendingString:key] : key;
-    NSString* sym = c.h()->kind == kImage ? @"photo" : c.h()->kind == kFile ? @"doc" : @"text.alignleft";
-    v.imageView.image = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:nil];
-    if (c.h()->kind == kImage) [self thumbnail:c.name into:v index:idx];
+    bool image = c.h()->kind == kImage;
+    NSString* sym = image ? @"photo" : c.h()->kind == kFile ? @"doc" : @"text.alignleft";
+    Source from = sourceOf(c);
+    v.app.image = from.icon ?: [NSImage imageWithSystemSymbolName:sym accessibilityDescription:nil];
+    v.app.accessibilityLabel = from.name;
+    v.imageView.image = nil;
+    v.thumbWidth.constant = image ? 80 : 0;
+    v.thumbGap.constant = image ? 8 : 0;
+    if (image) [self thumbnail:c.name into:v index:idx];
     return v;
 }
 - (void)thumbnail:(std::string)name into:(Cell*)cell index:(int)idx {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        Clip c;  // own mapping, so a reload cannot pull it away
-        if (!load(name, c)) return;
-        CFDataRef d = CFDataCreateWithBytesNoCopy(nullptr, (const UInt8*)c.main(), c.h()->mainLen, kCFAllocatorNull);
-        CGImageSourceRef s = CGImageSourceCreateWithData(d, nullptr);
-        CGImageRef img = nullptr;
-        NSString* label = nil;
-        if (s) {
-            NSDictionary* p = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(s, 0, nullptr));
-            label = [NSString stringWithFormat:@"Image  %@ × %@", p[@"PixelWidth"], p[@"PixelHeight"]];
-            img = CGImageSourceCreateThumbnailAtIndex(s, 0, (__bridge CFDictionaryRef)@{
-                (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
-                (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
-                (id)kCGImageSourceThumbnailMaxPixelSize: @160});
-            CFRelease(s);
-        }
-        CFRelease(d);
-        munmap((void*)c.map, c.size);
-        if (!img) return;
-        NSImage* image = [[NSImage alloc] initWithCGImage:img
-            size:NSMakeSize(CGImageGetWidth(img) / 2.0, CGImageGetHeight(img) / 2.0)];
-        CGImageRelease(img);
+        NSString* dims = nil;
+        NSImage* image = decode(name, 160, &dims);
+        if (!image) return;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (cell.clip != idx || idx >= (int)gClips.size() || gClips[idx].name != name) return;
             cell.imageView.image = image;
-            cell.textField.stringValue = label;
+            cell.textField.stringValue = [@"Image  " stringByAppendingString:dims];
         });
     });
 }
@@ -427,8 +638,8 @@ static void runSetup() {
     switch (e.keyCode) {
         case 36: case 76: [self choose:row plain:(f & NSEventModifierFlagShift) != 0]; return YES;
         case 53: exit(kExitNothing);
-        case 125: [self select:row + 1]; return YES;
-        case 126: [self select:row - 1]; return YES;
+        case 125: [self select:row + 1]; [self previewSoon]; return YES;
+        case 126: [self select:row - 1]; [self previewSoon]; return YES;
         case 51:
             if (f != NSEventModifierFlagOption || !has) return NO;
             unlink((gDir + "/" + gClips[gShown[row]].name).c_str());

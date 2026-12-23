@@ -9,7 +9,7 @@ $(APP): $(wildcard src/*) $(wildcard assets/*) Info.plist Makefile
 	rm -rf $(APP) && mkdir -p $(BIN) $(APP)/Contents/Resources
 	cp Info.plist $(APP)/Contents/
 	cp assets/AppIcon.icns assets/MenuIcon*.png $(APP)/Contents/Resources/
-	clang++ $(FLAGS) src/watcher.cpp -framework Carbon -o $(BIN)/Featherclip
+	clang++ $(FLAGS) src/watcher.cpp -framework Carbon -framework ImageIO -o $(BIN)/Featherclip
 	clang++ $(FLAGS) -fobjc-arc src/picker.mm -framework Cocoa -framework ImageIO \
 	  -framework ServiceManagement -o $(BIN)/FeatherclipPicker
 	clang++ $(FLAGS) -fobjc-arc src/menu.mm -framework Cocoa -o $(BIN)/FeatherclipMenu
