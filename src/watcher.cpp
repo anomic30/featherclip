@@ -475,16 +475,26 @@ static void watchShots() {
     if (source && there && dir == current && st.st_ino == watched.st_ino && st.st_dev == watched.st_dev)
         return;
     if (source) { dispatch_source_cancel(source); dispatch_release(source); source = nullptr; }
-    int fd = there ? open(dir.c_str(), O_EVTONLY | O_CLOEXEC) : -1;
-    if (fd < 0) return;
-    current = dir;
-    watched = st;
-    source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, fd, DISPATCH_VNODE_WRITE,
-                                    dispatch_get_main_queue());
-    dispatch_source_set_event_handler(source, ^{ gShotTries = 12; gShotsChanged = true; });
-    dispatch_source_set_cancel_handler(source, ^{ close(fd); });
-    dispatch_resume(source);
-    gShotTries = 1;  // anything that arrived while nothing was watching
+    static bool opening;
+    if (!there || opening) return;
+    opening = true;
+    // macOS holds this call until its permission prompt is answered, so it must
+    // not run on the main thread, where it would stop everything else.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        int fd = open(dir.c_str(), O_EVTONLY | O_CLOEXEC);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            opening = false;
+            if (fd < 0) return;
+            current = dir;
+            watched = st;
+            source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, fd, DISPATCH_VNODE_WRITE,
+                                            dispatch_get_main_queue());
+            dispatch_source_set_event_handler(source, ^{ gShotTries = 12; gShotsChanged = true; });
+            dispatch_source_set_cancel_handler(source, ^{ close(fd); });
+            dispatch_resume(source);
+            gShotTries = 1;  // anything that arrived while nothing was watching
+        });
+    });
 }
 
 // ---------------------------------------------------------------- children
