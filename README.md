@@ -21,6 +21,13 @@ asks for the first time you choose a clip. Without it, the clip is copied and
 you press ⌘V. The permission has to be granted again after a rebuild, because
 the app is signed ad hoc.
 
+## Screenshots
+
+Screenshots macOS saves to a file (⇧⌘3, ⇧⌘4) are also put on the clipboard and
+in the history. If the floating thumbnail is on, macOS only saves the file once
+the thumbnail goes away, so the clip appears then. macOS may ask to let
+Featherclip read the folder your screenshots go to.
+
 ## Keys
 
 ↩ paste · ⇧↩ paste as plain text · ⌘1–9 paste that row · ⌥P pin · ⌥⌫ delete · esc close
