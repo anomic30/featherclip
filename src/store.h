@@ -34,7 +34,8 @@ struct Header {
 // so a clip that is used again keeps its original source.
 #define kSourceFlavor "org.nspasteboard.source"
 
-enum { kExitNothing = 0, kExitPaste = 10, kExitQuit = 11 };
+// How the picker closed, plus the report that it opened.
+enum { kExitNothing = 0, kExitPaste = 10, kExitQuit = 11, kPickerOpened = 12 };
 
 inline std::string storeDir() {
     if (const char* d = getenv("FEATHERCLIP_DIR")) return d;

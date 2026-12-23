@@ -20,16 +20,18 @@ static const size_t kMaxClips = 500;
 static const uint64_t kMaxStoreBytes = 1ull << 30;  // unpinned clips on disk
 static const CFIndex kMaxClipBytes = 64 << 20;      // one clip
 static const double kPollSeconds = 0.5;
+static const double kKeepPicker = 60;  // seconds a closed picker waits, to reopen at once
 
 static std::string gDir;
 static PasteboardRef gBoard;
 static pid_t gPicker, gCapture, gShots, gMenu;
+static bool gOpen;  // the picker is on screen, not just waiting in the background
 static int gTries;      // captures still to attempt for the current change
 static bool gChanged;   // pasteboard changed while a capture was running
 static int gShotTries;  // same pair, for the screenshot folder
 static bool gShotsChanged;
 static double gLastCopy;   // when something other than our screenshots was copied
-static double gPickerClosed;
+static double gPickerClosed, gPickerUsed;
 static double gHoldShots;  // no screenshots before this time; a paste is under way
 
 // Marks clipboard content we put there ourselves and have already saved.
@@ -488,14 +490,20 @@ static void watchShots() {
 // ---------------------------------------------------------------- children
 
 // Runs a program and calls `done` with its exit code on the main thread.
-static pid_t launch(const char* suffix, const char* arg, const char* arg2, void (^done)(int)) {
+// `keep` is a file descriptor to share with it.
+static pid_t launch(const char* suffix, const char* arg, const char* arg2, void (^done)(int), int keep = -1) {
     char self[PATH_MAX];
     uint32_t n = sizeof self;
     if (_NSGetExecutablePath(self, &n)) return 0;
     std::string path = std::string(self) + suffix;
     char* argv[] = {(char*)path.c_str(), (char*)arg, (char*)arg2, nullptr};
     pid_t pid;
-    if (posix_spawn(&pid, path.c_str(), nullptr, nullptr, argv, environ)) return 0;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (keep >= 0) posix_spawn_file_actions_addinherit_np(&fa, keep);
+    int err = posix_spawn(&pid, path.c_str(), &fa, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (err) return 0;
     dispatch_source_t s = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, pid,
                                                  DISPATCH_PROC_EXIT, dispatch_get_main_queue());
     dispatch_source_set_event_handler(s, ^{
@@ -524,7 +532,7 @@ static void poll(CFRunLoopTimerRef, void*) {
     // asking for access to the folder or a network disk hangs.
     // Clipboard captures go first, so gLastCopy is up to date.
     bool settled = gTries <= 0 && !gCapture;
-    if (gShotTries > 0 && !gShots && settled && !gPicker && t > gHoldShots) {
+    if (gShotTries > 0 && !gShots && settled && !gOpen && t > gHoldShots) {
         gShotsChanged = false;
         char since[32];
         snprintf(since, sizeof since, "%.6f", gLastCopy);
@@ -532,6 +540,10 @@ static void poll(CFRunLoopTimerRef, void*) {
             gShots = 0;
             if (!gShotsChanged) gShotTries = code == kEmpty ? gShotTries - 1 : 0;
         });
+    }
+    if (gPicker && !gOpen && t - gPickerUsed > kKeepPicker) {
+        kill(gPicker, SIGTERM);
+        gPicker = 0;
     }
     static int ticks;
     if (++ticks % 20 == 0) watchShots();
@@ -561,17 +573,44 @@ static void sendPaste() {
     if (src) CFRelease(src);
 }
 
+static void onPicker(int code) {
+    gPickerUsed = now();
+    gOpen = code == kPickerOpened;
+    if (gOpen) return;
+    if (code == kExitQuit) exit(0);
+    gPickerClosed = gPickerUsed;
+    gHoldShots = gPickerClosed + 1;
+    if (code == kExitPaste)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC),
+                       dispatch_get_main_queue(), ^{ sendPaste(); });
+}
+
+// The picker stays around for a while after it closes. It reports each opening
+// and closing as one byte on a pipe, and SIGUSR1 opens or closes it.
 static void togglePicker() {
-    if (gPicker) { kill(gPicker, SIGTERM); return; }
-    gPicker = launch("Picker", nullptr, nullptr, ^(int code) {
+    gPickerUsed = now();
+    if (gPicker) { kill(gPicker, SIGUSR1); return; }
+    int ends[2];
+    if (pipe(ends)) return;
+    for (int e : {ends[0], ends[1]}) fcntl(e, F_SETFD, FD_CLOEXEC);
+    __block pid_t pid = launch("Picker", "--stay", std::to_string(ends[1]).c_str(), ^(int) {
+        if (gPicker != pid) return;  // already replaced
         gPicker = 0;
-        if (code == kExitQuit) exit(0);
-        gPickerClosed = now();
-        gHoldShots = gPickerClosed + 1;
-        if (code == kExitPaste)
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC),
-                           dispatch_get_main_queue(), ^{ sendPaste(); });
+        if (gOpen) onPicker(kExitNothing);
+    }, ends[1]);
+    close(ends[1]);
+    if (!pid) { close(ends[0]); return; }
+    gPicker = pid;
+    gOpen = true;
+    int from = ends[0];
+    dispatch_source_t s = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, from, 0, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(s, ^{
+        unsigned char code;
+        if (read(from, &code, 1) == 1) { if (gPicker == pid) onPicker(code); }
+        else { dispatch_source_cancel(s); dispatch_release(s); }
     });
+    dispatch_source_set_cancel_handler(s, ^{ close(from); });
+    dispatch_resume(s);
 }
 
 static OSStatus onHotKey(EventHandlerCallRef, EventRef, void*) { togglePicker(); return noErr; }

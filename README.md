@@ -6,7 +6,7 @@
 
 **Everything you copy. Almost none of your memory.**
 
-A native clipboard history for macOS that runs in about 6 MB.
+A native clipboard history for macOS that runs in about 4 MB.
 
 [**Download for Mac**](../../releases/latest) · macOS 13 or later · Apple silicon and Intel
 
@@ -20,8 +20,8 @@ A native clipboard history for macOS that runs in about 6 MB.
 
 <table align="center">
 <tr>
-<td align="center" width="200"><h2>6 MB</h2>memory in the background</td>
-<td align="center" width="200"><h2>0.16 s</h2>to open 500 clips</td>
+<td align="center" width="200"><h2>4 MB</h2>memory in the background</td>
+<td align="center" width="200"><h2>0.01 s</h2>to reopen 500 clips</td>
 <td align="center" width="200"><h2>0.5 MB</h2>download</td>
 <td align="center" width="200"><h2>0</h2>network connections</td>
 </tr>
@@ -33,8 +33,11 @@ Most clipboard managers keep their whole interface loaded all day, for the few
 seconds you use it. Featherclip doesn't.
 
 **It only runs what it needs.** A tiny C++ watcher notices when you copy. The
-history window is a separate program that starts when you ask for it and hands
-back all of its memory when you're done.
+history window is a separate program that starts when you ask for it.
+
+**It's ready when you are.** After you close the window, it waits a minute in case you
+need it again, and reopens in about one screen refresh. Then it quits and gives all of
+its memory back.
 
 **History lives on disk.** Your clips never sit in memory, so 500 of them cost the
 same as five.
@@ -59,21 +62,30 @@ in a folder only your user account can read. It is not encrypted.
 
 ## How it compares
 
-| | Memory in use | Download | History kept | Price |
-|:--|:--|:--|:--|:--|
-| **Featherclip** | **6 MB** ¹ | **0.5 MB** | **500 clips, plus pinned** | **Free** |
-| Maccy | 879 MB ² | 5.3 MB | 200 clips by default | Free, open source |
-| Clipy | Not measured | 14.8 MB | 30 clips by default | Free, open source |
-| Flycut | Not measured | 1.3 MB | 40 clips by default | Free, open source |
-| Paste | Not measured | — | — | $29.99 a year or $89.99 once |
-| Raycast | Not measured | — | 3 months; longer with Pro | Free, with a paid plan |
-| Alfred | Not measured | — | Up to 3 months | £40 Powerpack |
-| Spotlight | Built into macOS | None | Up to 7 days | Included with macOS 26 |
+We gave four apps the same 200 copies, at the same time, on the same Mac.
+
+| | Memory after 200 copies | Processor time | Download | History kept |
+|:--|--:|--:|--:|:--|
+| **Featherclip** 1.2.0 | **4 MB** ¹ | **3 s** ² | **0.5 MB** | **500 clips, plus pinned** |
+| Flycut 1.9.6 | 63 MB | 2.5 s | 1.3 MB | 40 clips by default, text only |
+| Clipy 1.4.2 | 176 MB | 17 s | 14.8 MB | 30 clips by default |
+| Maccy 2.8.0 | 203 MB | 66 s | 5.3 MB | 200 clips by default |
+
+All four are free. These apps cost money or come with something bigger, and we haven't
+measured them:
+
+| | History kept | Price |
+|:--|:--|:--|
+| Paste | — | $29.99 a year or $89.99 once |
+| Raycast | 3 months; longer with Pro | Free, with a paid plan |
+| Alfred | Up to 3 months | £40 Powerpack |
+| Spotlight | Up to 7 days | Included with macOS 26 |
 
 <sub>
-Facts checked December 2026 against each project's releases, source code or product page; Spotlight's from press coverage of macOS 26.1. A dash means we couldn't confirm it.<br>
-¹ Version 1.1.0, shortly after launch. The optional menu bar icon adds about 13 MB, and the history window uses 25 to 30 MB while it's open.<br>
-² Version 2.3.0 after 13 days of real use, so not a like-for-like test. Maccy has improved its memory use since, and 2.8.0 fixes a leak that affected every history item. We haven't measured it.
+Tested 23 December 2026 with 190 pieces of text and 10 images, one copy every 0.65 seconds. Memory was read 25 seconds after the last copy. It was one run with default settings, using copies of the apps re-signed under test names so they started empty. Your numbers will vary.<br>
+¹ With the menu bar icon turned on, add about 10 MB; the other apps' figures include theirs. The history window uses about 20 MB while open, and until a minute after you close it.<br>
+² An upper estimate that includes the helpers that save each clip. Maccy also reads the text inside images, which is part of its total.<br>
+Prices and limits checked December 2026 against each product's page or source code; Spotlight's from press coverage of macOS 26.1. A dash means we couldn't confirm it.
 </sub>
 
 **When another app is the better choice:** Paste syncs with your iPhone. Raycast and
@@ -86,9 +98,9 @@ footprint $(pgrep -x Featherclip) | grep phys_footprint
 ```
 
 Measured on a MacBook Pro with M4 Pro and macOS 27.0.1. Memory is the physical
-footprint, the figure Activity Monitor shows. Opening time is the median of 12 launches
-with 500 clips, from starting the picker to its window being on screen; the first launch
-took 0.42 s.
+footprint, the figure Activity Monitor shows. Reopening time is from the request to the
+window being on screen, with 500 clips. If the window hasn't been used in the last minute,
+opening takes about 0.2 s, or longer the first time after you start your Mac.
 
 ## Install
 
@@ -166,11 +178,12 @@ make dmg    # the installer
 
 | Process | Runs | Memory | Source |
 |:--|:--|:--|:--|
-| Watcher | Always | 6 MB | [`src/watcher.cpp`](src/watcher.cpp) |
-| History window | While open | 25 to 30 MB | [`src/picker.mm`](src/picker.mm) |
-| Menu bar icon | If turned on | 13 MB | [`src/menu.mm`](src/menu.mm) |
+| Watcher | Always | 4 MB | [`src/watcher.cpp`](src/watcher.cpp) |
+| History window | While open, plus a minute | 20 MB | [`src/picker.mm`](src/picker.mm) |
+| Menu bar icon | If turned on | 10 MB | [`src/menu.mm`](src/menu.mm) |
 
 The watcher never starts AppKit, Apple's interface framework, or creates a window, which is
 what keeps it small. (macOS maps the shared library in by itself; the figures include that.)
+An app that does nothing but wait for events takes about 1.8 MB on the same Mac.
 Each clip is one file, described in [`src/store.h`](src/store.h). Builds are signed ad hoc,
 so macOS asks for permissions again after each rebuild.

@@ -18,6 +18,7 @@ struct Clip {
 static std::string gDir;
 static std::vector<Clip> gClips;
 static std::vector<int> gShown;
+static int gReport = -1;  // pipe to the watcher when it wants us to stay around
 
 static bool load(const std::string& name, Clip& c) {
     int fd = open((gDir + "/" + name).c_str(), O_RDONLY);
@@ -185,7 +186,7 @@ static void runSetup() {
         : @"Press ⇧⌘C at any time to see everything you have copied.\n\nTo keep Featherclip, "
            "quit it, drag it to your Applications folder and open it from there.";
     [a addButtonWithTitle:@"Get Started"];
-    NSButton* bar = [NSButton checkboxWithTitle:@"Show in menu bar (uses about 13 MB more memory)" target:nil action:nil];
+    NSButton* bar = [NSButton checkboxWithTitle:@"Show in menu bar (uses about 10 MB more memory)" target:nil action:nil];
     NSButton* login = [NSButton checkboxWithTitle:@"Start at login" target:nil action:nil];
     bar.state = prefBool(CFSTR("menuBar"));
     login.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled;
@@ -350,7 +351,7 @@ static const CGFloat kPreviewW = 340, kPreviewMaxH = 420, kInfoH = 40, kPad = 12
 @end
 
 @interface App : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource,
-                           NSTableViewDelegate, NSSearchFieldDelegate>
+                           NSTableViewDelegate, NSSearchFieldDelegate, NSMenuDelegate>
 @end
 
 @implementation App {
@@ -361,10 +362,14 @@ static const CGFloat kPreviewW = 340, kPreviewMaxH = 420, kInfoH = 40, kPad = 12
     Preview* _preview;
     NSPoint _lastMouse;
     NSInteger _previewRow;  // shown or about to be; -1 for none
+    NSCache<NSString*, NSArray*>* _thumbs;
+    dispatch_source_t _changes;  // the history folder
+    bool _stale;                 // the list no longer matches the folder
 }
 
-- (void)applicationDidFinishLaunching:(NSNotification*)n {
-    loadAll();
+- (void)build {
+    _thumbs = [NSCache new];
+    _thumbs.countLimit = 40;
     const CGFloat W = 420, H = 460;
     _panel = [[Panel alloc] initWithContentRect:NSMakeRect(0, 0, W, H)
         styleMask:NSWindowStyleMaskNonactivatingPanel | NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView
@@ -425,7 +430,10 @@ static const CGFloat kPreviewW = 340, kPreviewMaxH = 420, kInfoH = 40, kPad = 12
     NSPopUpButton* more = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(W - 50, 5, 40, 24) pullsDown:YES];
     more.bordered = NO;
     more.refusesFirstResponder = YES;
-    more.menu = [self optionsMenu];
+    more.menu = [NSMenu new];
+    more.menu.delegate = self;
+    [more.menu addItemWithTitle:@"" action:nil keyEquivalent:@""].image =
+        [NSImage imageWithSystemSymbolName:@"ellipsis.circle" accessibilityDescription:@"Options"];
     more.accessibilityLabel = @"Options";
     [bg addSubview:more];
 
@@ -433,7 +441,35 @@ static const CGFloat kPreviewW = 340, kPreviewMaxH = 420, kInfoH = 40, kPad = 12
         return [self handleKey:e] ? nil : e;
     }];
 
-    [self filter:0];
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification*)n {
+    [self build];
+    [self show];
+    if (gReport < 0) return;
+    // While waiting in the background, keep the list drawn and up to date, so
+    // that showing it is all that is left to do.
+    int fd = open(gDir.c_str(), O_EVTONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    _changes = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, fd, DISPATCH_VNODE_WRITE, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(_changes, ^{ self->_stale = true; [self prepareSoon]; });
+    dispatch_resume(_changes);
+}
+
+- (void)prepareSoon {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(prepare) object:nil];
+    if (!_panel.visible) [self performSelector:@selector(prepare) withObject:nil afterDelay:0.05];
+}
+- (void)prepare {
+    if (_panel.visible) return;
+    if (_stale) [self reload:0];
+    [_panel.contentView layoutSubtreeIfNeeded];
+    [_panel display];
+}
+
+- (void)show {
+    const CGFloat W = NSWidth(_panel.frame), H = NSHeight(_panel.frame);
+    if (!_changes || _stale) [self reload:0];
     NSPoint m = NSEvent.mouseLocation;
     NSScreen* screen = NSScreen.mainScreen;
     for (NSScreen* s in NSScreen.screens) if (NSMouseInRect(m, s.frame, NO)) screen = s;
@@ -443,12 +479,28 @@ static const CGFloat kPreviewW = 340, kPreviewMaxH = 420, kInfoH = 40, kPad = 12
     _lastMouse = m;
     [_panel makeKeyAndOrderFront:nil];
     [_panel makeFirstResponder:_search];
+    [self report:kPickerOpened];
 }
 
-- (NSMenu*)optionsMenu {
-    NSMenu* m = [NSMenu new];
-    NSMenuItem* face = [m addItemWithTitle:@"" action:nil keyEquivalent:@""];
-    face.image = [NSImage imageWithSystemSymbolName:@"ellipsis.circle" accessibilityDescription:@"Options"];
+- (void)report:(unsigned char)code { if (gReport >= 0) write(gReport, &code, 1); }
+
+// Closes the window. The process ends too, unless the watcher keeps it for next time.
+- (void)finish:(int)code {
+    if (gReport < 0) exit(code);
+    if (!_panel.visible) return;
+    [self hidePreview];
+    _panel.delegate = nil;  // hiding resigns key, which would report closing twice
+    [_panel orderOut:nil];
+    _panel.delegate = self;
+    [self report:code];
+    _search.stringValue = @"";
+    _stale = true;
+    [self prepareSoon];
+}
+- (void)toggle { _panel.visible ? [self finish:kExitNothing] : [self show]; }
+
+- (void)menuNeedsUpdate:(NSMenu*)m {
+    while (m.numberOfItems > 1) [m removeItemAtIndex:1];  // the first is the button itself
     NSMenuItem* login = [m addItemWithTitle:@"Start at login" action:@selector(toggleLogin) keyEquivalent:@""];
     login.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled;
     NSMenuItem* bar = [m addItemWithTitle:@"Show in menu bar" action:@selector(toggleMenuBar) keyEquivalent:@""];
@@ -460,31 +512,31 @@ static const CGFloat kPreviewW = 340, kPreviewMaxH = 420, kInfoH = 40, kPad = 12
     [m addItem:NSMenuItem.separatorItem];
     NSMenuItem* quit = [m addItemWithTitle:@"Quit Featherclip" action:@selector(quit) keyEquivalent:@""];
     login.target = quit.target = self;
-    return m;
 }
 
 - (void)toggleLogin {
     setLogin(SMAppService.mainAppService.status != SMAppServiceStatusEnabled);
-    exit(kExitNothing);
+    [self finish:kExitNothing];
 }
 - (void)toggleMenuBar {
     prefSet(CFSTR("menuBar"), !prefBool(CFSTR("menuBar")));
     if (getppid() > 1) kill(getppid(), SIGUSR2);
-    exit(kExitNothing);
+    [self finish:kExitNothing];
 }
-- (void)quit { exit(kExitQuit); }
+- (void)quit { [self finish:kExitQuit]; }
 - (void)clearAll {
     for (auto& c : gClips)
         if (!isPinned(c.name)) unlink((gDir + "/" + c.name).c_str());
     [self reload:0];
 }
-- (void)windowDidResignKey:(NSNotification*)n { exit(kExitNothing); }
+- (void)windowDidResignKey:(NSNotification*)n { [self finish:kExitNothing]; }
 
 // ---- list
 
 - (void)reload:(NSInteger)row {
     for (auto& c : gClips) munmap((void*)c.map, c.size);
     gClips.clear();
+    _stale = false;
     loadAll();
     [self filter:row];
 }
@@ -604,11 +656,18 @@ static const CGFloat kPreviewW = 340, kPreviewMaxH = 420, kInfoH = 40, kPad = 12
     return v;
 }
 - (void)thumbnail:(std::string)name into:(Cell*)cell index:(int)idx {
+    NSString* key = @(name.substr(0, 33).c_str());  // the same with or without its pin
+    if (NSArray* hit = [_thumbs objectForKey:key]) {
+        cell.imageView.image = hit[0];
+        cell.textField.stringValue = hit[1];
+        return;
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSString* dims = nil;
         NSImage* image = decode(name, 160, &dims);
         if (!image) return;
         dispatch_async(dispatch_get_main_queue(), ^{
+            [self->_thumbs setObject:@[image, [@"Image  " stringByAppendingString:dims]] forKey:key];
             if (cell.clip != idx || idx >= (int)gClips.size() || gClips[idx].name != name) return;
             cell.imageView.image = image;
             cell.textField.stringValue = [@"Image  " stringByAppendingString:dims];
@@ -623,8 +682,8 @@ static const CGFloat kPreviewW = 340, kPreviewMaxH = 420, kInfoH = 40, kPad = 12
     const Clip& c = gClips[gShown[row]];
     if (!copyToPasteboard(c, plain && c.h()->kind == kText)) { NSBeep(); return; }
     _panel.delegate = nil;  // hiding resigns key, which would report "nothing chosen"
-    [_panel orderOut:nil];
-    exit(kExitPaste);
+    if (gReport < 0) [_panel orderOut:nil];
+    [self finish:kExitPaste];
 }
 - (void)clicked { [self choose:_table.clickedRow plain:NO]; }
 
@@ -637,7 +696,7 @@ static const CGFloat kPreviewW = 340, kPreviewMaxH = 420, kInfoH = 40, kPad = 12
     bool has = row >= 0 && row < (NSInteger)gShown.size();
     switch (e.keyCode) {
         case 36: case 76: [self choose:row plain:(f & NSEventModifierFlagShift) != 0]; return YES;
-        case 53: exit(kExitNothing);
+        case 53: [self finish:kExitNothing]; return YES;
         case 125: [self select:row + 1]; [self previewSoon]; return YES;
         case 126: [self select:row - 1]; [self previewSoon]; return YES;
         case 51:
@@ -671,6 +730,20 @@ int main(int argc, char** argv) {
         NSApp.activationPolicy = NSApplicationActivationPolicyAccessory;
         if (argc > 1 && !strcmp(argv[1], "--setup")) { runSetup(); return 0; }
         App* app = [App new];
+        if (argc > 2 && !strcmp(argv[1], "--stay")) {
+            gReport = atoi(argv[2]);
+            signal(SIGPIPE, SIG_IGN);
+            signal(SIGUSR1, SIG_IGN);
+            static dispatch_source_t toggle, gone;  // kept for the life of the process
+            toggle = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGUSR1, 0,
+                                            dispatch_get_main_queue());
+            dispatch_source_set_event_handler(toggle, ^{ [app toggle]; });
+            dispatch_resume(toggle);
+            gone = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, getppid(), DISPATCH_PROC_EXIT,
+                                          dispatch_get_main_queue());
+            dispatch_source_set_event_handler(gone, ^{ exit(0); });
+            dispatch_resume(gone);
+        }
         NSApp.delegate = app;
         [NSApp run];
     }
